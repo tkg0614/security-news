@@ -9,6 +9,8 @@ var CONFIG = {
   SHEET_ARTICLES: '記事',
   SHEET_SOURCES: '情報源の状態',
   SHEET_LOG: 'ログ',
+  SHEET_SETUP: 'iPhone設定',
+  APP_PAGE: 'https://tkg0614.github.io/security-news/',
   KEEP_DAYS: 14,            // シートに残す日数
   FIRST_DAYS: 3,            // 新しく見つけた記事のうち、これより古いものは入れない
   SNAPSHOT_DAYS: 7,         // アプリに渡す日数
@@ -43,6 +45,8 @@ function onOpen() {
     .addItem('1. Gemini の API キーを登録', 'menuSetApiKey')
     .addItem('2. 初期設定（シート作成・30分ごとの実行）', 'menuSetup')
     .addItem('3. 合言葉を表示', 'menuShowKey')
+    .addItem('4. iPhone 用の設定リンクを作る', 'makeIphoneLink')
+    .addItem('iPhone 用の設定リンクを消す', 'clearIphoneLink')
     .addSeparator()
     .addItem('いますぐ集める', 'runCollect')
     .addItem('動作の確認（Gemini につながるか）', 'menuTestGemini')
@@ -76,6 +80,29 @@ function menuSetup() {
 function menuShowKey() {
   var key = PropertiesService.getScriptProperties().getProperty('APP_KEY');
   SpreadsheetApp.getUi().alert(key ? 'アプリの設定画面に入れる合言葉:\n\n' + key : 'まだありません。「2. 初期設定」を実行してください。');
+}
+
+/** iPhone 用の設定リンクを「iPhone設定」シートに書く（合言葉が入るので、使い終わったら消す） */
+function makeIphoneLink() {
+  var key = PropertiesService.getScriptProperties().getProperty('APP_KEY');
+  var url = ScriptApp.getService().getUrl();
+  if (!key || !url) throw new Error('合言葉かウェブアプリの URL がまだありません');
+  var link = CONFIG.APP_PAGE + '#/setup?u=' + encodeURIComponent(url) + '&k=' + encodeURIComponent(key);
+  var ss = SpreadsheetApp.getActive();
+  var sh = ss.getSheetByName(CONFIG.SHEET_SETUP) || ss.insertSheet(CONFIG.SHEET_SETUP);
+  sh.clear();
+  sh.getRange(1, 1).setValue('iPhone で下のリンクを開くと、アプリに URL と合言葉が入ります。');
+  sh.getRange(2, 1).setFormula('=HYPERLINK("' + link + '","アプリを設定する")');
+  sh.getRange(3, 1).setValue('ホーム画面のアプリで見本のままのときは、次の行を長押しでコピーし、アプリの「設定」の URL 欄に貼って「保存して読み込む」を押してください。');
+  sh.getRange(4, 1).setValue(link);
+  sh.getRange(5, 1).setValue('使い終わったら、メニューの「iPhone 用の設定リンクを消す」でこのシートを消してください。');
+  console.log('iPhone 用の設定リンクを書きました。つなぐ先: ' + url);
+}
+
+function clearIphoneLink() {
+  var ss = SpreadsheetApp.getActive();
+  var sh = ss.getSheetByName(CONFIG.SHEET_SETUP);
+  if (sh) ss.deleteSheet(sh);
 }
 
 function menuResetKey() {

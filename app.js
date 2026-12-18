@@ -5,7 +5,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.0.1';
   var LS = 'sn.';
   var PAGE = 60;
 
@@ -589,6 +589,22 @@
   }
 
   // ---------- 描画と操作 ----------
+  // 設定リンク（…#/setup?u=GASのURL&k=合言葉）から URL と合言葉を取り出して保存する
+  function applySetup(text) {
+    var i = String(text || '').indexOf('#/setup?');
+    if (i < 0) return false;
+    var q = {};
+    text.slice(i + 8).split('&').forEach(function (kv) {
+      var p = kv.split('=');
+      try { q[p[0]] = decodeURIComponent(p.slice(1).join('=')); } catch (e) { /* 壊れた値は無視 */ }
+    });
+    if (!q.u || !q.k || !/^https:\/\/script\.google(usercontent)?\.com\//.test(q.u)) return false;
+    settings.url = q.u; settings.key = q.k;
+    save('url', settings.url); save('key', settings.key);
+    state.body = {};
+    return true;
+  }
+
   function route() {
     var m = location.hash.replace(/^#/, '');
     if (m.indexOf('/a/') === 0) return { name: 'article', id: decodeURIComponent(m.slice(3)) };
@@ -665,8 +681,10 @@
       return;
     }
     if (act === 'connect') {
-      settings.url = $('#s-url').value.trim();
-      settings.key = $('#s-key').value.trim();
+      if (!applySetup($('#s-url').value.trim())) {
+        settings.url = $('#s-url').value.trim();
+        settings.key = $('#s-key').value.trim();
+      }
       var msg = $('#s-msg');
       if (settings.url && !/^https:\/\/script\.google(usercontent)?\.com\//.test(settings.url)) {
         msg.className = 'msg err'; msg.textContent = 'GAS のウェブアプリの URL（https://script.google.com/… で始まるもの）を入れてください。'; return;
@@ -700,13 +718,23 @@
   document.addEventListener('keydown', function (e) {
     if (e.target.id === 's-prod' && e.key === 'Enter') { e.preventDefault(); $('[data-act=addprod]').click(); }
   });
-  window.addEventListener('hashchange', render);
+  function setupFromHash() {
+    if (!applySetup(location.hash)) return false;
+    history.replaceState(null, '', location.pathname + location.search + '#/'); // 合言葉を履歴に残さない
+    toast('URL と合言葉を入れました');
+    return true;
+  }
+  window.addEventListener('hashchange', function () {
+    if (setupFromHash()) { render(); refresh(true); return; }
+    render();
+  });
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'visible' && Date.now() - state.fetchedAt > 10 * 60000) refresh(true);
   });
 
   // ---------- 起動 ----------
   if (state.snap) prepare(state.snap);
+  setupFromHash();
   render();
   refresh(true);
   if ('serviceWorker' in navigator && location.protocol === 'https:') {

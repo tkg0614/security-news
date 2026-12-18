@@ -1,6 +1,6 @@
 /* 画面のファイルだけを端末に置いておく（ニュースの中身は置かない）。
  * 画面を直したら VERSION を上げると、次に開いたときに入れ替わります。 */
-var VERSION = 'v1.0.0';
+var VERSION = 'v1.0.1';
 var FILES = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'demo.json', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', function (e) {
