@@ -845,8 +845,9 @@ function summarize_(data, started, budget) {
   try { models = pickModels_(false); } catch (e) { log_('モデル選択: ' + e.message); models = {}; }
   var done = 0;
   var pos = 0;
+  var liteBusy = false;
   while (pos < pending.length && Date.now() - started < limit) {
-    var useLite = models.lite && !cnt.liteOut && cnt.n < CONFIG.GEMINI_DAILY_LIMIT;
+    var useLite = !liteBusy && models.lite && !cnt.liteOut && cnt.n < CONFIG.GEMINI_DAILY_LIMIT;
     var useGemma = !useLite && models.gemma && !cnt.gemmaOut;
     if (!useLite && !useGemma) break;
     var size = useLite ? CONFIG.BATCH_SIZE : CONFIG.GEMMA_BATCH_SIZE;
@@ -871,6 +872,7 @@ function summarize_(data, started, budget) {
       });
     } catch (e) {
       if (e.quota) { if (useLite) cnt.liteOut = true; else cnt.gemmaOut = true; saveGeminiCount_(cnt); log_(model + ' が上限に達しました'); pos -= size; }
+      else if (e.busy && useLite && models.gemma && !cnt.gemmaOut) { liteBusy = true; pos -= size; log_(model + ' が混雑しているので、この回は ' + models.gemma + ' で要約します'); }
       else { log_('要約エラー（' + model + '）: ' + e.message); if (useLite && !e.busy) cnt.n++; saveGeminiCount_(cnt); break; }
     }
   }
