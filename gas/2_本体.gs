@@ -22,6 +22,8 @@ var CONFIG = {
   RUN_LIMIT_MS: 150 * 1000,       // 1回の実行で新しい作業を始めてよい時間（GAS は6分で止まる）
   COLLECT_LIMIT_MS: 75 * 1000,    // そのうち情報源の取得・読み取りに使う時間
   FETCH_CHUNK: 20,                // 情報源を同時に取りに行く数
+  HANG_REST_MS: 24 * 3600 * 1000, // 1か所だけで取りに行っても止まった情報源を休ませる時間
+  SUSPECT_PER_RUN: 4,             // 止まったことがある情報源を1回で確かめる数
   MAX_URLS_PER_RUN: 80,           // 1回で取りに行く情報源の URL の上限（残りは次の回）
   FEED_MAX_ITEMS: 100,            // 1つのフィードから読む記事の上限
   XML_FALLBACK_MAX: 300000,       // 正規表現で読めないとき XML として読み直すのはこの文字数まで
@@ -134,30 +136,36 @@ function runCollect() {
   if (!lock.tryLock(5000)) return;
   var started = Date.now();
   var t = { collect: 0, save: 0, summarize: 0 };
+  var counted = 0;
   try {
     var budget = runBudget_();
     if (!budget) { lock.releaseLock(); return; }
     var sh = setupSheets_();
     var data = readArticles_(sh);
-    var info = collect_(data, started, budget);
-    t.collect = Date.now() - started;
+    console.log('読み込みおわり ' + data.rows.length + '行 ' + (Date.now() - started) + 'ms'); var info = collect_(data, started, budget);
+    t.collect = Date.now() - started; console.log('収集おわり ' + Math.round(t.collect / 1000) + '秒 ' + data.rows.length + '行');
     // 要約の前にいったん保存する（途中で止まっても集めた記事は残る）
     cleanup_(data);
     writeArticles_(sh, data);
-    t.save = Date.now() - started - t.collect;
+    t.save = Date.now() - started - t.collect; console.log('保存おわり ' + Math.round(t.save / 1000) + '秒');
     var summarized = summarize_(data, started, budget);
     t.summarize = Date.now() - started - t.collect - t.save;
     cleanup_(data);
     writeArticles_(sh, data);
     var snap = buildSnapshot_(data);
     saveSnapshot_(snap);
-    addRuntime_(Date.now() - started);
+    counted = Date.now();
+    addRuntime_(counted - started);
     log_('追加 ' + info.added + ' 件 / 要約 ' + summarized + ' 件 / 取得 ' + info.done + '/' + info.due + ' か所' +
       (info.left ? '（残り ' + info.left + ' か所は次回）' : '') + ' / ' + Math.round((Date.now() - started) / 1000) + ' 秒' +
       '（取得 ' + Math.round(t.collect / 1000) + '・保存 ' + Math.round(t.save / 1000) + '・要約 ' + Math.round(t.summarize / 1000) + '）' +
       (info.slow.length ? ' / 遅い: ' + info.slow.join(', ') : ''));
+    // 止まったことがある情報源は、全部保存したあとで1か所ずつ確かめる
+    var chk = checkSuspects_(sh, data, started, budget);
+    if (chk) log_('止まったことがある情報源を確認: ' + (chk.checked.join(' ') || 'なし') + ' / 追加 ' + chk.added + ' 件' + (chk.left ? '（残り ' + chk.left + ' か所）' : ''));
+    addRuntime_(Date.now() - counted);
   } catch (e) {
-    try { addRuntime_(Date.now() - started); } catch (e2) {}
+    try { addRuntime_(Date.now() - (counted || started)); } catch (e2) {}
     log_('エラー: ' + e.message + '\n' + (e.stack || ''));
     throw e;
   } finally {
@@ -232,9 +240,11 @@ function runBudget_() {
 function collect_(data, started, budget) {
   budget = budget || { collect: CONFIG.COLLECT_LIMIT_MS };
   var props = PropertiesService.getScriptProperties();
-  var last = JSON.parse(props.getProperty('LAST_FETCH') || '{}');
   var now = Date.now();
+  var susp = recoverInflight_(props, now);
+  var last = JSON.parse(props.getProperty('LAST_FETCH') || '{}');
   var due = SOURCES.filter(function (s) {
+    if (susp[s.id]) return false;  // 止まったことがある情報源は、あとで1か所ずつ確かめる
     var every = (s.every || 30) * 60000;
     return !last[s.id] || now - last[s.id] >= every - 5 * 60000;
   });
@@ -247,76 +257,166 @@ function collect_(data, started, budget) {
     plan.push(s); urlCount += n;
   });
 
-  var status = readSourceStatus_();
-  var cutoff = now - CONFIG.FIRST_DAYS * 86400000;
-  var current = JSON.parse(props.getProperty('CURRENT') || '{}');
-  var info = { added: 0, due: due.length, done: 0, left: 0, slow: [] };
+  var ctx = newFetchCtx_(data, props, now);
+  ctx.info.due = due.length;
   var timeUp = function () { return Date.now() - started > budget.collect; };
 
   var pos = 0;
   while (pos < plan.length) {
     if (timeUp()) break;
     // 情報源をまとめて取りに行く（1つの情報源の URL は同じまとまりに入れる）
-    var chunk = [], reqs = [], owners = [];
+    var chunk = [], nurl = 0;
     while (pos < plan.length) {
-      var s0 = plan[pos], urls = s0.urls || [s0.url];
-      if (reqs.length && reqs.length + urls.length > CONFIG.FETCH_CHUNK) break;
-      chunk.push(s0); pos++;
-      urls.forEach(function (u) {
-        reqs.push({ url: u, muteHttpExceptions: true, followRedirects: true, headers: { 'Accept': 'application/rss+xml, application/atom+xml, application/xml, application/json, text/xml, */*' } });
-        owners.push(s0);
-      });
+      var s0 = plan[pos], n0 = (s0.urls || [s0.url]).length;
+      if (nurl && nurl + n0 > CONFIG.FETCH_CHUNK) break;
+      chunk.push(s0); pos++; nurl += n0;
     }
-    var t0 = Date.now();
-    var responses;
-    try {
-      responses = UrlFetchApp.fetchAll(reqs);
-    } catch (e) {
-      // 1件の失敗で全体が止まらないよう、1件ずつ取り直す
-      responses = reqs.map(function (q) {
-        if (timeUp()) return null;
-        try { return UrlFetchApp.fetch(q.url, q); } catch (e2) { return null; }
-      });
-    }
-    var ft = Date.now() - t0;
-    if (ft > 20000) info.slow.push('取得 ' + Math.round(ft / 1000) + ' 秒（' + chunk.map(function (x) { return x.id; }).join(' ') + '）');
+    fetchChunk_(chunk, ctx, started);
+  }
+  ctx.info.left = due.length - pos;
+  writeSourceStatus_(ctx.status);
+  return ctx.info;
+}
 
-    // 情報源ごとに、全部の URL を読んでから記録する
-    var bySrc = {};
-    responses.forEach(function (res, idx) {
-      var s = owners[idx];
-      (bySrc[s.id] = bySrc[s.id] || { s: s, res: [] }).res.push(res);
+function newFetchCtx_(data, props, now) {
+  return {
+    data: data, props: props, now: now,
+    status: readSourceStatus_(),
+    last: JSON.parse(props.getProperty('LAST_FETCH') || '{}'),
+    current: JSON.parse(props.getProperty('CURRENT') || '{}'),
+    cutoff: now - CONFIG.FIRST_DAYS * 86400000,
+    info: { added: 0, due: 0, done: 0, left: 0, slow: [] }
+  };
+}
+
+/**
+ * まとまり1つ分の情報源を取りに行き、読んで記事を足す。
+ * 取りに行く前に「取得中」を残しておき、応答が返らず実行ごと止まったときは次の回で分かるようにする。
+ */
+function fetchChunk_(chunk, ctx, started) {
+  var reqs = [], owners = [];
+  chunk.forEach(function (s) {
+    (s.urls || [s.url]).forEach(function (u) {
+      reqs.push({ url: u, muteHttpExceptions: true, followRedirects: true, headers: { 'Accept': 'application/rss+xml, application/atom+xml, application/xml, application/json, text/xml, */*' } });
+      owners.push(s);
     });
-    chunk.forEach(function (s) {
-      var st = status[s.id] || (status[s.id] = { id: s.id, name: s.name });
-      st.tried = new Date();
-      var t1 = Date.now();
-      var items = [], okAny = false, errMsg = '';
-      (bySrc[s.id] ? bySrc[s.id].res : []).forEach(function (res) {
-        if (!res) { errMsg = errMsg || '取得できず'; return; }
-        var code = res.getResponseCode();
-        if (code >= 400) { errMsg = errMsg || 'HTTP ' + code; return; }
-        try {
-          items = items.concat(s.kind === 'kev' ? parseKev_(res.getContentText()) : parseFeed_(decode_(res)));
-          okAny = true;
-        } catch (e) {
-          errMsg = errMsg || '読めず: ' + String(e.message).slice(0, 80);
-        }
-      });
-      var pt = Date.now() - t1;
-      if (pt > 5000) info.slow.push(s.id + ' 読み取り ' + Math.round(pt / 1000) + ' 秒');
-      if (!okAny) { st.result = errMsg || '取得できず'; last[s.id] = now; return; }
-      st.ok = new Date(); st.result = errMsg ? 'OK（一部 ' + errMsg + '）' : 'OK'; st.count = items.length;
-      last[s.id] = now;
-      info.done++;
-      info.added += addItems_(data, s, items, now, cutoff, current);
+  });
+  var ids = chunk.map(function (x) { return x.id; });
+  var t0 = Date.now(); console.log('取得開始 ' + Math.round((t0 - started) / 1000) + '秒 ' + ids.join(' '));
+  ctx.props.setProperty('INFLIGHT', JSON.stringify({ ids: ids, at: t0 }));
+  var responses;
+  try {
+    responses = UrlFetchApp.fetchAll(reqs);
+  } catch (e) {
+    // 1件の失敗で全体が止まらないよう、1件ずつ取り直す
+    responses = reqs.map(function (q) {
+      try { return UrlFetchApp.fetch(q.url, q); } catch (e2) { return null; }
     });
   }
-  info.left = due.length - pos;
-  props.setProperty('CURRENT', JSON.stringify(current));
-  props.setProperty('LAST_FETCH', JSON.stringify(last));
-  writeSourceStatus_(status);
-  return info;
+  ctx.props.deleteProperty('INFLIGHT');
+  var ft = Date.now() - t0; console.log('取得終了 ' + Math.round(ft / 1000) + '秒');
+  if (ft > 20000) ctx.info.slow.push('取得 ' + Math.round(ft / 1000) + ' 秒（' + ids.join(' ') + '）');
+
+  // 情報源ごとに、全部の URL を読んでから記録する
+  var bySrc = {};
+  responses.forEach(function (res, idx) {
+    var s = owners[idx];
+    (bySrc[s.id] = bySrc[s.id] || { s: s, res: [] }).res.push(res);
+  });
+  var okIds = [];
+  chunk.forEach(function (s) {
+    var st = ctx.status[s.id] || (ctx.status[s.id] = { id: s.id, name: s.name });
+    st.tried = new Date();
+    var t1 = Date.now();
+    var items = [], okAny = false, errMsg = '';
+    (bySrc[s.id] ? bySrc[s.id].res : []).forEach(function (res) {
+      if (!res) { errMsg = errMsg || '取得できず'; return; }
+      var code = res.getResponseCode();
+      if (code >= 400) { errMsg = errMsg || 'HTTP ' + code; return; }
+      try {
+        items = items.concat(s.kind === 'kev' ? parseKev_(res.getContentText()) : parseFeed_(decode_(res)));
+        okAny = true;
+      } catch (e) {
+        errMsg = errMsg || '読めず: ' + String(e.message).slice(0, 80);
+      }
+    });
+    var pt = Date.now() - t1; console.log(s.id + ' 読み取り ' + pt + 'ms ' + (okAny ? items.length + '件' : errMsg));
+    if (pt > 5000) ctx.info.slow.push(s.id + ' 読み取り ' + Math.round(pt / 1000) + ' 秒');
+    ctx.last[s.id] = ctx.now;
+    if (!okAny) { st.result = errMsg || '取得できず'; return; }
+    st.ok = new Date(); st.result = errMsg ? 'OK（一部 ' + errMsg + '）' : 'OK'; st.count = items.length;
+    ctx.info.done++;
+    ctx.info.added += addItems_(ctx.data, s, items, ctx.now, ctx.cutoff, ctx.current);
+    okIds.push(s.id);
+  });
+  // まとまりごとに残す（あとで実行が止まっても、取り終えた情報源をくり返さない）
+  ctx.props.setProperty('CURRENT', JSON.stringify(ctx.current));
+  ctx.props.setProperty('LAST_FETCH', JSON.stringify(ctx.last));
+  return okIds;
+}
+
+/**
+ * 前の回が「取得中」のまま止まっていたら、そのまとまりの情報源を「止まったことがある」として記録する。
+ * 1か所だけで取りに行って止まった情報源は、しばらく休ませる。
+ */
+function recoverInflight_(props, now) {
+  var susp = JSON.parse(props.getProperty('SUSPECT') || '{}');
+  var raw = props.getProperty('INFLIGHT');
+  if (raw) {
+    var f = {};
+    try { f = JSON.parse(raw); } catch (e) {}
+    var ids = f.ids || [];
+    ids.forEach(function (id) {
+      var x = susp[id] || (susp[id] = { n: 0 });
+      x.n++;
+      if (ids.length === 1) x.until = now + CONFIG.HANG_REST_MS;
+    });
+    props.setProperty('SUSPECT', JSON.stringify(susp));
+    props.deleteProperty('INFLIGHT');
+    log_('前の回は、次の情報源を取りに行ったまま止まりました: ' + ids.join(' ') +
+      (ids.length === 1 ? '（' + Math.round(CONFIG.HANG_REST_MS / 3600000) + ' 時間休ませます）' : '（1か所ずつ確かめます）'));
+  }
+  return susp;
+}
+
+/**
+ * 止まったことがある情報源を、ほかの作業を全部保存したあとで1か所ずつ取りに行く。
+ * ここで止まっても失うものはなく、次の回でその情報源を休ませる。
+ */
+function checkSuspects_(sh, data, started, budget) {
+  var props = PropertiesService.getScriptProperties();
+  var now = Date.now();
+  var susp = JSON.parse(props.getProperty('SUSPECT') || '{}');
+  var byId = {}; SOURCES.forEach(function (s) { byId[s.id] = s; });
+  Object.keys(susp).forEach(function (id) { if (!byId[id]) delete susp[id]; });
+  if (!Object.keys(susp).length) return null;
+  var cands = Object.keys(susp).filter(function (id) { return !susp[id].until || susp[id].until <= now; });
+  cands.sort(function (a, b) { return susp[a].n - susp[b].n; });
+  var ctx = newFetchCtx_(data, props, now);
+  var resting = Object.keys(susp).filter(function (id) { return susp[id].until > now; });
+  resting.forEach(function (id) {
+    var st = ctx.status[id] || (ctx.status[id] = { id: id, name: byId[id].name });
+    st.result = '応答がなく止まるため休止中（' + Utilities.formatDate(new Date(susp[id].until), 'Asia/Tokyo', 'M/d H:mm') + ' まで）';
+  });
+  if (!cands.length) { writeSourceStatus_(ctx.status); return null; }
+  var checked = [];
+  for (var i = 0; i < cands.length && checked.length < CONFIG.SUSPECT_PER_RUN; i++) {
+    // 時間が残っていなくても1か所は確かめる（ただし6分の上限に近いときはやめる）
+    var el = Date.now() - started;
+    if (el > 300000 || (checked.length && el > budget.total)) break;
+    var id = cands[i];
+    fetchChunk_([byId[id]], ctx, started);
+    delete susp[id];
+    props.setProperty('SUSPECT', JSON.stringify(susp));
+    checked.push(id);
+  }
+  writeSourceStatus_(ctx.status);
+  if (ctx.info.added) {
+    cleanup_(data);
+    writeArticles_(sh, data);
+    saveSnapshot_(buildSnapshot_(data));
+  }
+  return { checked: checked, added: ctx.info.added, left: Object.keys(susp).length };
 }
 
 /** 1つの情報源から読んだ記事を行にして足す。足した件数を返す */
