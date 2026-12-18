@@ -623,7 +623,10 @@ function parseDate_(v) {
 
 function toText_(html) {
   if (!html) return '';
-  return unescapeHtml_(String(html)
+  var s = String(html);
+  // 二重にエスケープされた HTML（&lt;p&gt; など）は、先に戻してからタグを外す
+  if (/&lt;[/]?[a-z][^&]*&gt;/i.test(s)) s = unescapeHtml_(s);
+  return unescapeHtml_(s
     .replace(/<!\[CDATA\[|\]\]>/g, '')
     .replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ')
     .replace(/<br\s*\/?>|<\/p>|<\/li>|<\/h\d>/gi, '\n')
