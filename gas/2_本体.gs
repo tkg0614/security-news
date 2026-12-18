@@ -85,7 +85,9 @@ function menuShowKey() {
 /** iPhone 用の設定リンクを「iPhone設定」シートに書く（合言葉が入るので、使い終わったら消す） */
 function makeIphoneLink() {
   var key = PropertiesService.getScriptProperties().getProperty('APP_KEY');
-  var url = ScriptApp.getService().getUrl();
+  // エディタから動かすと getUrl() は /dev を返すので、公開した /exec の URL をプロパティに入れておく
+  var url = PropertiesService.getScriptProperties().getProperty('WEBAPP_URL') || ScriptApp.getService().getUrl();
+  if (url && url.slice(-4) === '/dev') throw new Error('つなぐ先が /dev になっています。デプロイしたウェブアプリの URL（/exec）をスクリプト プロパティ WEBAPP_URL に入れてください');
   if (!key || !url) throw new Error('合言葉かウェブアプリの URL がまだありません');
   var link = CONFIG.APP_PAGE + '#/setup?u=' + encodeURIComponent(url) + '&k=' + encodeURIComponent(key);
   var ss = SpreadsheetApp.getActive();
