@@ -19,7 +19,13 @@ var CONFIG = {
   BODY_CHARS: 3000,         // 要約に使う本文の文字数
   DESC_CHARS: 600,          // 保存する説明文の文字数
   REPOST_CHARS: 8000,       // 転載可の本文を保存する文字数
-  RUN_LIMIT_MS: 4 * 60 * 1000, // 1回の実行で使う時間の上限（GAS は6分で止まる）
+  RUN_LIMIT_MS: 150 * 1000,       // 1回の実行で新しい作業を始めてよい時間（GAS は6分で止まる）
+  COLLECT_LIMIT_MS: 75 * 1000,    // そのうち情報源の取得・読み取りに使う時間
+  FETCH_CHUNK: 20,                // 情報源を同時に取りに行く数
+  MAX_URLS_PER_RUN: 80,           // 1回で取りに行く情報源の URL の上限（残りは次の回）
+  FEED_MAX_ITEMS: 100,            // 1つのフィードから読む記事の上限
+  XML_FALLBACK_MAX: 300000,       // 正規表現で読めないとき XML として読み直すのはこの文字数まで
+  DAILY_RUNTIME_MS: 80 * 60 * 1000, // 1日の実行時間の目安（無料アカウントの上限は90分）
   SIMPLE_PER_RUN: 30        // Gemini が使えないときに簡易表示にする1回あたりの件数
 };
 
@@ -127,18 +133,31 @@ function runCollect() {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) return;
   var started = Date.now();
+  var t = { collect: 0, save: 0, summarize: 0 };
   try {
+    var budget = runBudget_();
+    if (!budget) { lock.releaseLock(); return; }
     var sh = setupSheets_();
     var data = readArticles_(sh);
-    var added = collect_(data, started);
-    var summarized = summarize_(data, started);
+    var info = collect_(data, started, budget);
+    t.collect = Date.now() - started;
+    // 要約の前にいったん保存する（途中で止まっても集めた記事は残る）
+    cleanup_(data);
+    writeArticles_(sh, data);
+    t.save = Date.now() - started - t.collect;
+    var summarized = summarize_(data, started, budget);
+    t.summarize = Date.now() - started - t.collect - t.save;
     cleanup_(data);
     writeArticles_(sh, data);
     var snap = buildSnapshot_(data);
     saveSnapshot_(snap);
     addRuntime_(Date.now() - started);
-    log_('追加 ' + added + ' 件 / 要約 ' + summarized + ' 件 / ' + Math.round((Date.now() - started) / 1000) + ' 秒');
+    log_('追加 ' + info.added + ' 件 / 要約 ' + summarized + ' 件 / 取得 ' + info.done + '/' + info.due + ' か所' +
+      (info.left ? '（残り ' + info.left + ' か所は次回）' : '') + ' / ' + Math.round((Date.now() - started) / 1000) + ' 秒' +
+      '（取得 ' + Math.round(t.collect / 1000) + '・保存 ' + Math.round(t.save / 1000) + '・要約 ' + Math.round(t.summarize / 1000) + '）' +
+      (info.slow.length ? ' / 遅い: ' + info.slow.join(', ') : ''));
   } catch (e) {
+    try { addRuntime_(Date.now() - started); } catch (e2) {}
     log_('エラー: ' + e.message + '\n' + (e.stack || ''));
     throw e;
   } finally {
@@ -182,11 +201,36 @@ function addRuntime_(ms) {
   props.setProperty('RUNTIME', JSON.stringify(rt));
 }
 
+/**
+ * この回に使ってよい時間を決める。1日の実行時間（無料アカウントは90分）を超えないよう、
+ * 今日の残り時間を残りの回数で割って、1回の時間を短くする。null のときはこの回は休む。
+ */
+function runBudget_() {
+  var props = PropertiesService.getScriptProperties();
+  var now = new Date();
+  var day = Utilities.formatDate(now, 'Asia/Tokyo', 'yyyy-MM-dd');
+  var rt = JSON.parse(props.getProperty('RUNTIME') || '{}');
+  var used = rt.day === day ? rt.ms : 0;
+  var left = CONFIG.DAILY_RUNTIME_MS - used;
+  if (left < 45 * 1000) {
+    if (!rt.skipLogged || rt.skipLogged !== day) {
+      rt.skipLogged = day; props.setProperty('RUNTIME', JSON.stringify(rt));
+      log_('今日の実行時間が目安（' + Math.round(CONFIG.DAILY_RUNTIME_MS / 60000) + ' 分）に近いので、日付が変わるまで休みます');
+    }
+    return null;
+  }
+  var hh = +Utilities.formatDate(now, 'Asia/Tokyo', 'H'), mm = +Utilities.formatDate(now, 'Asia/Tokyo', 'm');
+  var runsLeft = Math.max(1, Math.ceil(((24 - hh) * 60 - mm) / 30));
+  var per = Math.min(CONFIG.RUN_LIMIT_MS, Math.max(45 * 1000, left / runsLeft * 0.9));
+  return { total: per, collect: Math.min(CONFIG.COLLECT_LIMIT_MS, per * 0.5) };
+}
+
 // ==================================================================
 // 収集
 // ==================================================================
 
-function collect_(data, started) {
+function collect_(data, started, budget) {
+  budget = budget || { collect: CONFIG.COLLECT_LIMIT_MS };
   var props = PropertiesService.getScriptProperties();
   var last = JSON.parse(props.getProperty('LAST_FETCH') || '{}');
   var now = Date.now();
@@ -194,92 +238,134 @@ function collect_(data, started) {
     var every = (s.every || 30) * 60000;
     return !last[s.id] || now - last[s.id] >= every - 5 * 60000;
   });
-  var reqs = [], owners = [];
+  // 長く取っていない情報源から順に。1回で取りに行く数にも上限を設け、残りは次の回にまわす
+  due.sort(function (a, b) { return (last[a.id] || 0) - (last[b.id] || 0); });
+  var plan = [], urlCount = 0;
   due.forEach(function (s) {
-    (s.urls || [s.url]).forEach(function (u) {
-      reqs.push({ url: u, muteHttpExceptions: true, followRedirects: true, headers: { 'Accept': 'application/rss+xml, application/atom+xml, application/xml, application/json, text/xml, */*' } });
-      owners.push(s);
-    });
+    var n = (s.urls || [s.url]).length;
+    if (plan.length && urlCount + n > CONFIG.MAX_URLS_PER_RUN) return;
+    plan.push(s); urlCount += n;
   });
-  var responses = [];
-  for (var k = 0; k < reqs.length; k += 40) {
-    try {
-      responses = responses.concat(UrlFetchApp.fetchAll(reqs.slice(k, k + 40)));
-    } catch (e) {
-      // 1件の失敗で全体が止まらないよう、1件ずつ取り直す
-      reqs.slice(k, k + 40).forEach(function (q) {
-        try { responses.push(UrlFetchApp.fetch(q.url, q)); } catch (e2) { responses.push(null); }
-      });
-    }
-  }
+
   var status = readSourceStatus_();
   var cutoff = now - CONFIG.FIRST_DAYS * 86400000;
-  var added = 0;
   var current = JSON.parse(props.getProperty('CURRENT') || '{}');
-  var seenCurrent = {};
+  var info = { added: 0, due: due.length, done: 0, left: 0, slow: [] };
+  var timeUp = function () { return Date.now() - started > budget.collect; };
 
-  responses.forEach(function (res, idx) {
-    var s = owners[idx];
-    var st = status[s.id] || (status[s.id] = { id: s.id, name: s.name });
-    st.tried = new Date();
-    if (!res) { st.result = '取得できず'; return; }
-    var code = res.getResponseCode();
-    if (code >= 400) { st.result = 'HTTP ' + code; return; }
-    var items;
-    try {
-      items = s.kind === 'kev' ? parseKev_(res.getContentText()) : parseFeed_(decode_(res));
-    } catch (e) {
-      st.result = '読めず: ' + e.message.slice(0, 80);
-      return;
+  var pos = 0;
+  while (pos < plan.length) {
+    if (timeUp()) break;
+    // 情報源をまとめて取りに行く（1つの情報源の URL は同じまとまりに入れる）
+    var chunk = [], reqs = [], owners = [];
+    while (pos < plan.length) {
+      var s0 = plan[pos], urls = s0.urls || [s0.url];
+      if (reqs.length && reqs.length + urls.length > CONFIG.FETCH_CHUNK) break;
+      chunk.push(s0); pos++;
+      urls.forEach(function (u) {
+        reqs.push({ url: u, muteHttpExceptions: true, followRedirects: true, headers: { 'Accept': 'application/rss+xml, application/atom+xml, application/xml, application/json, text/xml, */*' } });
+        owners.push(s0);
+      });
     }
-    st.ok = new Date(); st.result = 'OK'; st.count = items.length;
-    last[s.id] = now;
-    if (s.current) seenCurrent[s.id] = seenCurrent[s.id] || [];
-    items.forEach(function (it) {
-      if (!it.link || !it.title) return;
-      var text = it.title + ' ' + (it.desc || '');
-      if (s.inc && !new RegExp(s.inc, 'i').test(text)) return;
-      if (s.exc && new RegExp(s.exc).test(it.title)) return;
-      if (s.urlInc && it.link.indexOf(s.urlInc) < 0) return;
-      if (s.urlExc && it.link.indexOf(s.urlExc) >= 0) return;
-      var url = normUrl_(it.link);
-      var id = s.id + ':' + hash_(url + (s.kind === 'kev' ? it.title : ''));
-      if (s.current) seenCurrent[s.id].push(id);
-      var pub = it.date && !isNaN(it.date) ? it.date : new Date();
-      if (pub.getTime() > now + 3600000) pub = new Date();
-      var exist = data.byId[id];
-      if (exist) {
-        // 障害の続報などで説明文が変わったら、要約を作り直す
-        var nd = cut_(it.desc || '', CONFIG.DESC_CHARS);
-        if (s.group === 'outage' && nd && nd !== exist[C['説明文']]) {
-          exist[C['説明文']] = nd;
-          if (exist[C['状態']] === 'done') exist[C['状態']] = 'new';
-        }
-        return;
-      }
-      if (pub.getTime() < cutoff) return;
-      var row = COLS.map(function () { return ''; });
-      row[C.id] = id;
-      row[C['取得']] = new Date();
-      row[C['公開']] = pub;
-      row[C['情報源ID']] = s.id;
-      row[C.URL] = url;
-      row[C['見出し']] = cut_(clean_(it.title), 300);
-      row[C['説明文']] = cut_(it.desc || '', CONFIG.DESC_CHARS);
-      if (s.disp === 'repost' || s.disp === 'raw') row[C['本文']] = cut_(it.content || it.desc || '', CONFIG.REPOST_CHARS);
-      else if (s.page === false && it.content) row[C['本文']] = cut_(it.content, CONFIG.BODY_CHARS);
-      row[C['状態']] = s.disp === 'title' ? 'skip' : 'new';
-      if (s.urgent) row[C['重要度']] = '緊急';
-      if (it.cves) row[C.CVE] = it.cves.join(' ');
-      data.rows.push(row);
-      data.byId[id] = row;
-      added++;
+    var t0 = Date.now();
+    var responses;
+    try {
+      responses = UrlFetchApp.fetchAll(reqs);
+    } catch (e) {
+      // 1件の失敗で全体が止まらないよう、1件ずつ取り直す
+      responses = reqs.map(function (q) {
+        if (timeUp()) return null;
+        try { return UrlFetchApp.fetch(q.url, q); } catch (e2) { return null; }
+      });
+    }
+    var ft = Date.now() - t0;
+    if (ft > 20000) info.slow.push('取得 ' + Math.round(ft / 1000) + ' 秒（' + chunk.map(function (x) { return x.id; }).join(' ') + '）');
+
+    // 情報源ごとに、全部の URL を読んでから記録する
+    var bySrc = {};
+    responses.forEach(function (res, idx) {
+      var s = owners[idx];
+      (bySrc[s.id] = bySrc[s.id] || { s: s, res: [] }).res.push(res);
     });
-  });
-  Object.keys(seenCurrent).forEach(function (k) { current[k] = seenCurrent[k]; });
+    chunk.forEach(function (s) {
+      var st = status[s.id] || (status[s.id] = { id: s.id, name: s.name });
+      st.tried = new Date();
+      var t1 = Date.now();
+      var items = [], okAny = false, errMsg = '';
+      (bySrc[s.id] ? bySrc[s.id].res : []).forEach(function (res) {
+        if (!res) { errMsg = errMsg || '取得できず'; return; }
+        var code = res.getResponseCode();
+        if (code >= 400) { errMsg = errMsg || 'HTTP ' + code; return; }
+        try {
+          items = items.concat(s.kind === 'kev' ? parseKev_(res.getContentText()) : parseFeed_(decode_(res)));
+          okAny = true;
+        } catch (e) {
+          errMsg = errMsg || '読めず: ' + String(e.message).slice(0, 80);
+        }
+      });
+      var pt = Date.now() - t1;
+      if (pt > 5000) info.slow.push(s.id + ' 読み取り ' + Math.round(pt / 1000) + ' 秒');
+      if (!okAny) { st.result = errMsg || '取得できず'; last[s.id] = now; return; }
+      st.ok = new Date(); st.result = errMsg ? 'OK（一部 ' + errMsg + '）' : 'OK'; st.count = items.length;
+      last[s.id] = now;
+      info.done++;
+      info.added += addItems_(data, s, items, now, cutoff, current);
+    });
+  }
+  info.left = due.length - pos;
   props.setProperty('CURRENT', JSON.stringify(current));
   props.setProperty('LAST_FETCH', JSON.stringify(last));
   writeSourceStatus_(status);
+  return info;
+}
+
+/** 1つの情報源から読んだ記事を行にして足す。足した件数を返す */
+function addItems_(data, s, items, now, cutoff, current) {
+  var inc = s.inc ? new RegExp(s.inc, 'i') : null;
+  var exc = s.exc ? new RegExp(s.exc) : null;
+  var seen = s.current ? [] : null;
+  var added = 0;
+  items.forEach(function (it) {
+    if (!it.link || !it.title) return;
+    var text = it.title + ' ' + (it.desc || '');
+    if (inc && !inc.test(text)) return;
+    if (exc && exc.test(it.title)) return;
+    if (s.urlInc && it.link.indexOf(s.urlInc) < 0) return;
+    if (s.urlExc && it.link.indexOf(s.urlExc) >= 0) return;
+    var url = normUrl_(it.link);
+    var id = s.id + ':' + hash_(url + (s.kind === 'kev' ? it.title : ''));
+    if (seen) seen.push(id);
+    var pub = it.date && !isNaN(it.date) ? it.date : new Date();
+    if (pub.getTime() > now + 3600000) pub = new Date();
+    var exist = data.byId[id];
+    if (exist) {
+      // 障害の続報などで説明文が変わったら、要約を作り直す
+      var nd = cut_(it.desc || '', CONFIG.DESC_CHARS);
+      if (s.group === 'outage' && nd && nd !== exist[C['説明文']]) {
+        exist[C['説明文']] = nd;
+        if (exist[C['状態']] === 'done') exist[C['状態']] = 'new';
+      }
+      return;
+    }
+    if (pub.getTime() < cutoff) return;
+    var row = COLS.map(function () { return ''; });
+    row[C.id] = id;
+    row[C['取得']] = new Date();
+    row[C['公開']] = pub;
+    row[C['情報源ID']] = s.id;
+    row[C.URL] = url;
+    row[C['見出し']] = cut_(clean_(it.title), 300);
+    row[C['説明文']] = cut_(it.desc || '', CONFIG.DESC_CHARS);
+    if (s.disp === 'repost' || s.disp === 'raw') row[C['本文']] = cut_(it.content || it.desc || '', CONFIG.REPOST_CHARS);
+    else if (s.page === false && it.content) row[C['本文']] = cut_(it.content, CONFIG.BODY_CHARS);
+    row[C['状態']] = s.disp === 'title' ? 'skip' : 'new';
+    if (s.urgent) row[C['重要度']] = '緊急';
+    if (it.cves) row[C.CVE] = it.cves.join(' ');
+    data.rows.push(row);
+    data.byId[id] = row;
+    added++;
+  });
+  if (seen) current[s.id] = seen;
   return added;
 }
 
@@ -317,14 +403,18 @@ function decode_(res) {
   try { return res.getContentText(cs); } catch (e) { return res.getContentText(); }
 }
 
-/** RSS 1.0 / 2.0 / Atom を読む。XML として読めないときは正規表現で読む */
+/**
+ * RSS 1.0 / 2.0 / Atom を読む。速い正規表現で読み、読めなかったときだけ XML として読み直す
+ * （大きなフィードを XML として読むと時間がかかり、6分の制限に当たるため）
+ */
 function parseFeed_(xml) {
   xml = xml.replace(/^\uFEFF/, '').replace(/^[^<]+/, '');
-  try {
-    return parseFeedXml_(xml);
-  } catch (e) {
-    return parseFeedRegex_(xml);
-  }
+  var items = parseFeedRegex_(xml, CONFIG.FEED_MAX_ITEMS);
+  if (items.length) return items;
+  if (xml.length > CONFIG.XML_FALLBACK_MAX) throw new Error('記事が見つからない');
+  items = parseFeedXml_(xml).slice(0, CONFIG.FEED_MAX_ITEMS);
+  if (!items.length) throw new Error('記事が見つからない');
+  return items;
 }
 
 function parseFeedXml_(xml) {
@@ -362,17 +452,25 @@ function parseFeedXml_(xml) {
   return out;
 }
 
-function parseFeedRegex_(xml) {
+function parseFeedRegex_(xml, max) {
   var out = [];
   var re = /<(item|entry)\b[\s\S]*?<\/\1>/gi, m;
-  while ((m = re.exec(xml))) {
+  while ((m = re.exec(xml)) && (!max || out.length < max)) {
     var b = m[0];
     var get = function (tag) {
       var r = new RegExp('<' + tag + '\\b[^>]*>([\\s\\S]*?)<\\/' + tag + '>', 'i').exec(b);
       return r ? r[1].replace(/^<!\[CDATA\[|\]\]>$/g, '').trim() : '';
     };
-    var link = get('link');
-    if (!link) { var h = /<link\b[^>]*href=["']([^"']+)["']/i.exec(b); link = h ? h[1] : ''; }
+    var link = /<link\b[^>]*\/>/i.test(b) ? '' : get('link');
+    if (!link) {
+      // Atom の <link href> は rel="alternate" か rel なしを選ぶ
+      var lre = /<link\b([^>]*)>/gi, lm;
+      while ((lm = lre.exec(b))) {
+        var href = /href=["']([^"']+)["']/i.exec(lm[1]);
+        var rel = /rel=["']([^"']+)["']/i.exec(lm[1]);
+        if (href && (!rel || rel[1] === 'alternate')) { link = href[1]; break; }
+      }
+    }
     if (!link) link = get('guid');
     var it = {
       title: toText_(get('title')),
@@ -384,7 +482,6 @@ function parseFeedRegex_(xml) {
     if (!it.desc && it.content) it.desc = cut_(it.content, CONFIG.DESC_CHARS);
     out.push(it);
   }
-  if (!out.length) throw new Error('記事が見つからない');
   return out;
 }
 
@@ -557,12 +654,21 @@ function callGemini_(model, items, jsonMode) {
       generationConfig: { temperature: 0.2 }
     };
   }
-  var res = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+  var req = {
     method: 'post', contentType: 'application/json', payload: JSON.stringify(body),
     headers: { 'x-goog-api-key': key }, muteHttpExceptions: true
-  });
+  };
+  var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent';
+  var res = UrlFetchApp.fetch(url, req);
   var code = res.getResponseCode();
+  if (code === 500 || code === 503) {
+    // Gemini 側の混雑。少し待って1回だけやり直す
+    Utilities.sleep(3000);
+    res = UrlFetchApp.fetch(url, req);
+    code = res.getResponseCode();
+  }
   if (code === 429) { var e = new Error('回数の上限'); e.quota = true; throw e; }
+  if (code === 500 || code === 503) { var eb = new Error('Gemini が混雑しています（HTTP ' + code + '）。次の回にやり直します'); eb.busy = true; throw eb; }
   if (code !== 200) throw new Error('HTTP ' + code + ' ' + res.getContentText().slice(0, 300));
   var j = JSON.parse(res.getContentText());
   var text = ((((j.candidates || [])[0] || {}).content || {}).parts || []).map(function (p) { return p.text || ''; }).join('');
@@ -593,7 +699,8 @@ function sourceById_(id) {
   return SRC_INDEX_[id];
 }
 
-function summarize_(data, started) {
+function summarize_(data, started, budget) {
+  var limit = (budget && budget.total) || CONFIG.RUN_LIMIT_MS;
   var props = PropertiesService.getScriptProperties();
   if (!props.getProperty('GEMINI_API_KEY')) return 0;
   var products = JSON.parse(props.getProperty('MY_PRODUCTS') || 'null') || DEFAULT_PRODUCTS;
@@ -606,7 +713,7 @@ function summarize_(data, started) {
   try { models = pickModels_(false); } catch (e) { log_('モデル選択: ' + e.message); models = {}; }
   var done = 0;
   var pos = 0;
-  while (pos < pending.length && Date.now() - started < CONFIG.RUN_LIMIT_MS) {
+  while (pos < pending.length && Date.now() - started < limit) {
     var useLite = models.lite && !cnt.liteOut && cnt.n < CONFIG.GEMINI_DAILY_LIMIT;
     var useGemma = !useLite && models.gemma && !cnt.gemmaOut;
     if (!useLite && !useGemma) break;
@@ -632,14 +739,14 @@ function summarize_(data, started) {
       });
     } catch (e) {
       if (e.quota) { if (useLite) cnt.liteOut = true; else cnt.gemmaOut = true; saveGeminiCount_(cnt); log_(model + ' が上限に達しました'); pos -= size; }
-      else { log_('要約エラー（' + model + '）: ' + e.message); if (useLite) cnt.n++; saveGeminiCount_(cnt); break; }
+      else { log_('要約エラー（' + model + '）: ' + e.message); if (useLite && !e.busy) cnt.n++; saveGeminiCount_(cnt); break; }
     }
   }
   // Gemini が使えないとき、古くなった英語の記事だけ簡易表示にする
   if ((cnt.liteOut || cnt.n >= CONFIG.GEMINI_DAILY_LIMIT) && (cnt.gemmaOut || !models.gemma)) {
     var n = 0;
     pending.forEach(function (r) {
-      if (n >= CONFIG.SIMPLE_PER_RUN || r[C['状態']] !== 'new' || Date.now() - started > CONFIG.RUN_LIMIT_MS + 30000) return;
+      if (n >= CONFIG.SIMPLE_PER_RUN || r[C['状態']] !== 'new' || Date.now() - started > limit + 20000) return;
       var age = Date.now() - new Date(r[C['取得']]).getTime();
       if (age < 30 * 60000) return;
       try {
