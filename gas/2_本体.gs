@@ -845,7 +845,7 @@ function summarize_(data, started, budget) {
   try { models = pickModels_(false); } catch (e) { log_('モデル選択: ' + e.message); models = {}; }
   var done = 0;
   var pos = 0;
-  var liteBusy = false;
+  var liteBusy = false, allBusy = false;
   while (pos < pending.length && Date.now() - started < limit) {
     var useLite = !liteBusy && models.lite && !cnt.liteOut && cnt.n < CONFIG.GEMINI_DAILY_LIMIT;
     var useGemma = !useLite && models.gemma && !cnt.gemmaOut;
@@ -873,11 +873,11 @@ function summarize_(data, started, budget) {
     } catch (e) {
       if (e.quota) { if (useLite) cnt.liteOut = true; else cnt.gemmaOut = true; saveGeminiCount_(cnt); log_(model + ' が上限に達しました'); pos -= size; }
       else if (e.busy && useLite && models.gemma && !cnt.gemmaOut) { liteBusy = true; pos -= size; log_(model + ' が混雑しているので、この回は ' + models.gemma + ' で要約します'); }
-      else { log_('要約エラー（' + model + '）: ' + e.message); if (useLite && !e.busy) cnt.n++; saveGeminiCount_(cnt); break; }
+      else { if (e.busy) allBusy = true; log_('要約エラー（' + model + '）: ' + e.message); if (useLite && !e.busy) cnt.n++; saveGeminiCount_(cnt); break; }
     }
   }
-  // Gemini が使えないとき、古くなった英語の記事だけ簡易表示にする
-  if ((cnt.liteOut || cnt.n >= CONFIG.GEMINI_DAILY_LIMIT) && (cnt.gemmaOut || !models.gemma)) {
+  // Gemini が使えない（上限・混雑）とき、古くなった英語の記事だけ簡易表示にする
+  if (allBusy || (cnt.liteOut || cnt.n >= CONFIG.GEMINI_DAILY_LIMIT) && (cnt.gemmaOut || !models.gemma)) {
     var n = 0;
     pending.forEach(function (r) {
       if (n >= CONFIG.SIMPLE_PER_RUN || r[C['状態']] !== 'new' || Date.now() - started > limit + 20000) return;
