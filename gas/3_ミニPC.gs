@@ -47,12 +47,49 @@ function resetWorkerKey() {
   console.log('ミニPC の合言葉を作り直しました');
 }
 
+/**
+ * ミニPC が自分で作った合言葉を登録できる時間を開ける（合言葉をチャットやシートに出さずに渡すため）。
+ * 開いている間に1回だけ登録でき、登録したら閉じる。
+ */
+function openWorkerPairing() {
+  PropertiesService.getScriptProperties().setProperty('PAIR_UNTIL', String(Date.now() + 2 * 3600 * 1000));
+  console.log('ミニPC の合言葉を登録できる時間を2時間開けました（1回だけ）');
+}
+
+function closeWorkerPairing() {
+  PropertiesService.getScriptProperties().deleteProperty('PAIR_UNTIL');
+}
+
+/** 登録：{ action: 'register', new_key: '32〜128文字の英数字と - _' } */
+function workerRegister_(body) {
+  var props = PropertiesService.getScriptProperties();
+  var until = parseInt(props.getProperty('PAIR_UNTIL') || '0', 10);
+  if (!until || Date.now() > until) return { ok: false, error: 'pairing closed' };
+  var k = typeof body.new_key === 'string' ? body.new_key : '';
+  if (k.length < 32 || k.length > 128 || /[^A-Za-z0-9_-]/.test(k)) return { ok: false, error: 'bad key' };
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(WORKER.LOCK_WAIT_MS)) return { ok: false, error: 'busy', retry: true };
+  try {
+    if (!props.getProperty('PAIR_UNTIL')) return { ok: false, error: 'pairing closed' };
+    props.setProperty('WORKER_KEY', k);
+    props.deleteProperty('PAIR_UNTIL');
+    var fp = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, k).slice(0, 4)
+      .map(function (b) { return ('0' + (b & 255).toString(16)).slice(-2); }).join('');
+    log_('ミニPC の合言葉を登録しました（指紋 ' + fp + '）');
+    return { ok: true, fingerprint: fp };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function doPost(e) {
   var res;
   try {
     var body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     var key = PropertiesService.getScriptProperties().getProperty('WORKER_KEY');
-    if (!key || typeof body.key !== 'string' || body.key !== key) {
+    if (body.action === 'register') {
+      res = workerRegister_(body);
+    } else if (!key || typeof body.key !== 'string' || body.key !== key) {
       res = { ok: false, error: 'auth' };
     } else if (body.action === 'pending') {
       res = workerPending_(body);
