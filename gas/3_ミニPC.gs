@@ -111,7 +111,7 @@ function cleanWorkerResult_(o) {
     what: s(o.what, 60), impact: s(o.impact, 60), cause: s(o.cause, 60), action: s(o.action, 80),
     category: pick(o.category, WORKER_ENUM.category, 'その他'),
     importance: pick(o.importance, WORKER_ENUM.importance, 'なし'),
-    topic: s(o.topic, 80).toLowerCase().replace(/[^a-z0-9\-_.]/g, '-'),
+    topic: s(o.topic, 80).toLowerCase().replace(/[^a-z0-9_.-]/g, '-'),
     status: pick(o.status, WORKER_ENUM.status, 'なし'),
     cves: arr(o.cves, 20, 30),
     products: arr(o.products, 5, 60)
@@ -121,7 +121,7 @@ function cleanWorkerResult_(o) {
 /** ローカル AI の要約を記事に書き込む */
 function workerResults_(body) {
   var results = Array.isArray(body.results) ? body.results.slice(0, 50) : [];
-  var model = 'local:' + String(body.model || 'unknown').replace(/[^\w.:\-\/]/g, '').slice(0, 60);
+  var model = 'local:' + String(body.model || 'unknown').replace(/[^A-Za-z0-9_.:/-]/g, '').slice(0, 60);
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(WORKER.LOCK_WAIT_MS)) return { ok: false, error: 'busy', retry: true };
   try {
