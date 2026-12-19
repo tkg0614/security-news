@@ -63,6 +63,7 @@ function menuSetApiKey() {
   if (!key) return;
   PropertiesService.getScriptProperties().setProperty('GEMINI_API_KEY', key);
   PropertiesService.getScriptProperties().deleteProperty('MODELS');
+  PropertiesService.getScriptProperties().deleteProperty('GEMINI_OFF');
   ui.alert('登録しました。次に「2. 初期設定」を実行してください。');
 }
 
@@ -801,6 +802,7 @@ function callGemini_(model, items, jsonMode) {
   }
   if (code === 429) { var e = new Error('回数の上限'); e.quota = true; throw e; }
   if (code === 500 || code === 503) { var eb = new Error('Gemini が混雑しています（HTTP ' + code + '）。次の回にやり直します'); eb.busy = true; throw eb; }
+  if (code === 401 || code === 403) { var ea = new Error('Gemini の API キーが使えなくなりました（HTTP ' + code + '）'); ea.auth = true; throw ea; }
   if (code !== 200) throw new Error('HTTP ' + code + ' ' + res.getContentText().slice(0, 300));
   var j = JSON.parse(res.getContentText());
   var text = ((((j.candidates || [])[0] || {}).content || {}).parts || []).map(function (p) { return p.text || ''; }).join('');
@@ -842,10 +844,10 @@ function summarize_(data, started, budget) {
 
   var cnt = geminiCount_();
   var models;
-  try { models = pickModels_(false); } catch (e) { log_('モデル選択: ' + e.message); models = {}; }
+  try { models = props.getProperty('GEMINI_OFF') ? {} : pickModels_(false); } catch (e) { log_('モデル選択: ' + e.message); models = {}; }
   var done = 0;
   var pos = 0;
-  var liteBusy = false, allBusy = false;
+  var liteBusy = false, allBusy = !!props.getProperty('GEMINI_OFF');
   while (pos < pending.length && Date.now() - started < limit) {
     var useLite = !liteBusy && models.lite && !cnt.liteOut && cnt.n < CONFIG.GEMINI_DAILY_LIMIT;
     var useGemma = !useLite && models.gemma && !cnt.gemmaOut;
@@ -873,6 +875,7 @@ function summarize_(data, started, budget) {
     } catch (e) {
       if (e.quota) { if (useLite) cnt.liteOut = true; else cnt.gemmaOut = true; saveGeminiCount_(cnt); log_(model + ' が上限に達しました'); pos -= size; }
       else if (e.busy && useLite && models.gemma && !cnt.gemmaOut) { liteBusy = true; pos -= size; log_(model + ' が混雑しているので、この回は ' + models.gemma + ' で要約します'); }
+      else if (e.auth) { props.setProperty('GEMINI_OFF', String(new Date())); allBusy = true; log_(e.message + '。要約を止めて、見出しの機械翻訳だけにします（新しいキーを登録すると再開します）'); break; }
       else { if (e.busy) allBusy = true; log_('要約エラー（' + model + '）: ' + e.message); if (useLite && !e.busy) cnt.n++; saveGeminiCount_(cnt); break; }
     }
   }
