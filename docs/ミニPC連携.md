@@ -21,7 +21,7 @@ GAS（Google Apps Script）のウェブアプリに、ミニPC から取りに�
 
 ### 0. 合言葉を登録する（最初の1回）
 
-GAS で `openWorkerPairing` を実行すると、24時間のあいだ1回だけ登録できる。ミニPC は自分で乱数の合言葉を作り（例：Python の `secrets.token_urlsafe(48)`、32〜128 文字の英数字と `-` `_`）、ファイルに保存してから送る。
+GAS で `openWorkerPairing` を実行すると、3日間のあいだ1回だけ登録できる。ミニPC は自分で乱数の合言葉を作り（例：Python の `secrets.token_urlsafe(48)`、32〜128 文字の英数字と `-` `_`）、ファイルに保存してから送る。
 
 ```json
 { "action": "register", "new_key": "<自分で作った合言葉>" }

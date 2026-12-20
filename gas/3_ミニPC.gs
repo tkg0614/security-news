@@ -52,8 +52,8 @@ function resetWorkerKey() {
  * 開いている間に1回だけ登録でき、登録したら閉じる。
  */
 function openWorkerPairing() {
-  PropertiesService.getScriptProperties().setProperty('PAIR_UNTIL', String(Date.now() + 24 * 3600 * 1000));
-  console.log('ミニPC の合言葉を登録できる時間を24時間開けました（1回だけ）');
+  PropertiesService.getScriptProperties().setProperty('PAIR_UNTIL', String(Date.now() + 72 * 3600 * 1000));
+  console.log('ミニPC の合言葉を登録できる時間を3日間開けました（1回だけ）');
 }
 
 function closeWorkerPairing() {
