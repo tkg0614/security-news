@@ -812,18 +812,20 @@ function callGemini_(model, items, jsonMode) {
 }
 
 /** 要約の順番を決める点数 */
+// 要約する順番：基本は新しい順。緊急・マイ製品・障害は同じくらいの新しさの中で前に出す（時間に換算して足す）。
+// 1週間より古い記事は、新しい記事がなくなってから回す。
 function priority_(r, products) {
-  var s = 0;
   var src = sourceById_(r[C['情報源ID']]) || {};
-  if (src.urgent || r[C['重要度']] === '緊急') s += 100;
-  if (src.id === 'jpcert' && /注意喚起/.test(r[C['見出し']])) s += 100;
-  if (src.group === 'outage') s += 60;
+  var pub = new Date(r[C['公開']]).getTime();
+  var age = isNaN(pub) ? 24 : Math.max(0, (Date.now() - pub) / 3600000);
+  var s = -age;
+  if (src.urgent || r[C['重要度']] === '緊急') s += 12;
+  if (src.id === 'jpcert' && /注意喚起/.test(r[C['見出し']])) s += 12;
   var t = r[C['見出し']] + ' ' + r[C['説明文']];
-  if (products.some(function (p) { return t.indexOf(p) >= 0; })) s += 50;
-  if (src.pub) s += 20;
-  var age = (Date.now() - new Date(r[C['公開']]).getTime()) / 3600000;
-  s += Math.max(0, 48 - age) / 2;
-  if (r[C['状態']] === 'simple') s -= 30;
+  if (products.some(function (p) { return t.indexOf(p) >= 0; })) s += 12;
+  if (src.group === 'outage') s += 6;
+  if (src.pub) s += 2;
+  if (age > 24 * 7) s -= 10000;
   return s;
 }
 
